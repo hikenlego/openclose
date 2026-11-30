@@ -538,6 +538,35 @@ def quick_check(results, open_input, close_input, rules, staff_counts, quotas):
     return {"avail_bad": avail_bad, "quota_bad": quota_bad, "viol": viol, "applied_viol": applied_viol}
 
 
+# ---------------- 수동 수정 (교체 / 맞교환) ----------------
+def rebuild_staff_counts(results, old_counts):
+    sc = {n: {"open": 0, "close": 0, "prev_total": d.get("prev_total", 0)} for n, d in old_counts.items()}
+    for r in results:
+        sc.setdefault(r["오픈"], {"open": 0, "close": 0, "prev_total": 0})["open"] += 1
+        sc.setdefault(r["마감"], {"open": 0, "close": 0, "prev_total": 0})["close"] += 1
+    return sc
+
+
+def apply_changes(results, changes):
+    by_day = {r["일"]: r for r in results}
+    for (day, kind), person in changes.items():
+        by_day[day][kind] = person
+
+
+def refresh_after_edit():
+    """수정 후 통계·쿼터·상한·검증값을 현재 결과 기준으로 재계산"""
+    ss = st.session_state
+    gen = ss.gen_settings
+    ss.staff_counts = rebuild_staff_counts(ss.schedule_results, ss.staff_counts)
+    quotas = {n: d["open"] + d["close"] for n, d in ss.staff_counts.items() if n != "김상혁"}
+    ss.gen_quotas = quotas
+    slots, _, slot_week, _ = build_month_slots(ss.business_days, gen["open_input"], gen["close_input"])
+    rules, slack = ss.applied_rules, ss.get("week_slack")
+    ss.week_caps = build_week_caps(slots, slot_week, quotas, slack) if (rules.get("weekly") and slack is not None) else None
+    ss.ratio_caps = build_ratio_caps(slots, quotas, slack) if (rules.get("balance") and slack is not None) else None
+    gen["check"] = quick_check(ss.schedule_results, gen["open_input"], gen["close_input"], rules, ss.staff_counts, quotas)
+
+
 def build_footer_lines(gen, staff_counts):
     """이미지 하단에 넣을 생성 조건 문구. 반환: [(종류, 내용)] 종류 = h(제목) / t(문장) / rowh(표 머리) / row(표 행)"""
     import textwrap
@@ -585,6 +614,11 @@ def build_footer_lines(gen, staff_counts):
     if extra:
         lines += [("t", t) for t in wrap("직접 입력한 휴무일 설정: " + extra)]
 
+    if gen.get("manual_edits"):
+        lines.append(("h", f"수동 수정 {len(gen['manual_edits'])}건 (자동 배정 이후 직접 변경)"))
+        for t in gen["manual_edits"]:
+            lines += [("t", x) for x in wrap(t)]
+
     chk = gen["check"]
     lines.append(("h", "생성 직후 검증 결과"))
     lines.append(("t", "가용 인원 일치: " + ("통과" if not chk["avail_bad"] else "불일치 " + ", ".join(chk["avail_bad"][:5]))))
@@ -596,7 +630,10 @@ def build_footer_lines(gen, staff_counts):
     released = [f"{names[k]} {v}건" for k, v in chk["viol"].items() if not gen["rules"].get(k) and v]
     if released:
         lines += [("t", t) for t in wrap("해제한 조건에서 발생한 건수(참고): " + ", ".join(released))]
-    lines += [("t", t) for t in wrap("※ 같은 설정(가용 인원, 쿼터, 조건, 공휴일, 프로그램 버전)으로 다시 실행하면 동일한 결과가 만들어집니다.")]
+    if gen.get("manual_edits"):
+        lines += [("t", t) for t in wrap("※ 수동 수정이 반영된 결과라 같은 설정으로 다시 실행해도 동일하지 않을 수 있습니다. 균등 상한 표기는 수정 전 기준입니다.")]
+    else:
+        lines += [("t", t) for t in wrap("※ 같은 설정(가용 인원, 쿼터, 조건, 공휴일, 프로그램 버전)으로 다시 실행하면 동일한 결과가 만들어집니다.")]
     return lines
 
 
@@ -1264,6 +1301,89 @@ if "schedule_results" in st.session_state:
         h_extra, h_excl = gen["holiday_extra"], gen["exclude_holidays"]
     else:
         h_extra, h_excl = st.session_state.get("holiday_extra", ""), st.session_state.get("exclude_holidays", True)
+
+    if gen:
+        gen.setdefault("manual_edits", [])
+        gen.setdefault("undo", [])
+        with st.expander("근무 수정 (교체 / 맞교환)", expanded=bool(gen["manual_edits"])):
+            res = st.session_state.schedule_results
+            row_of = {r["일"]: r for r in res}
+            slot_list = [(r["일"], k) for r in res for k in ("오픈", "마감")
+                         if not (k == "마감" and r["요일"] in ("월", "수"))]  # 월·수 마감은 김상혁 고정
+
+            def label_nop(s):
+                r = row_of[s[0]]
+                return f"{target_month}/{r['일']}({r['요일']}) {s[1]}"
+
+            def slot_label(s):
+                return f"{label_nop(s)} · {row_of[s[0]][s[1]]}"
+
+            def avail_of(s):
+                src = gen["open_input"] if s[1] == "오픈" else gen["close_input"]
+                return [p for p in src.get(row_of[s[0]]["요일"], []) if p != "김상혁"]
+
+            mode = st.radio("방식", ["교체 (A → B)", "맞교환 (두 근무 서로 바꾸기)"], horizontal=True, key="edit_mode")
+            s1 = st.selectbox("수정할 근무", slot_list, format_func=slot_label, key="edit_s1")
+            cur1 = row_of[s1[0]][s1[1]]
+            changes = {}
+
+            if mode.startswith("교체"):
+                cands = [p for p in avail_of(s1) if p != cur1]
+                if cands:
+                    new_p = st.selectbox("새 근무자 (가용 인원만 표시)", cands, key="edit_new")
+                    changes = {s1: new_p}
+                else:
+                    st.info("이 근무에 교체할 수 있는 가용 인원이 없습니다.")
+            else:
+                partners = [s2 for s2 in slot_list if s2 != s1
+                            and row_of[s2[0]][s2[1]] != cur1
+                            and row_of[s2[0]][s2[1]] in avail_of(s1)
+                            and cur1 in avail_of(s2)]
+                if partners:
+                    s2 = st.selectbox("바꿀 상대 근무 (서로 가능한 근무만 표시)", partners, format_func=slot_label, key="edit_s2")
+                    changes = {s1: row_of[s2[0]][s2[1]], s2: cur1}
+                else:
+                    st.info("서로 바꿀 수 있는 근무가 없습니다.")
+
+            if changes:
+                ss = st.session_state
+                trial = [dict(r) for r in res]
+                apply_changes(trial, changes)
+                cnt = rebuild_staff_counts(trial, ss.staff_counts)
+                quo = {n: d["open"] + d["close"] for n, d in cnt.items() if n != "김상혁"}
+                chk = quick_check(trial, gen["open_input"], gen["close_input"], ss.applied_rules, cnt, quo)
+
+                diffs = []
+                for n in sorted(cnt):
+                    o = ss.staff_counts.get(n, {"open": 0, "close": 0})
+                    c = cnt[n]
+                    if (o["open"], o["close"]) != (c["open"], c["close"]):
+                        diffs.append(f"{n}: 오픈 {o['open']}→{c['open']} / 마감 {o['close']}→{c['close']} / 합계 {o['open']+o['close']}→{c['open']+c['close']}")
+                st.text("변경 미리보기\n" + ("\n".join(diffs) if diffs else "인원별 횟수 변동 없음"))
+
+                before = gen["check"]["applied_viol"]
+                worse = {k: v for k, v in chk["applied_viol"].items() if v > before.get(k, 0)}
+                if worse:
+                    st.warning("적용 중인 조건 위반이 생깁니다: " + ", ".join(f"{gen['rule_names'][k]} {v}건" for k, v in worse.items()))
+                else:
+                    st.success("적용 중인 배정 조건 위반 없음")
+                st.caption("주별 쏠림·오픈/마감 비중 상한은 적용 후 6번 교차검증에서 확인됩니다.")
+
+                if st.button("이 수정 적용", key="edit_apply"):
+                    note = ", ".join(f"{label_nop(s)} {row_of[s[0]][s[1]]}→{p}" for s, p in changes.items())
+                    gen["undo"].append([dict(r) for r in res])
+                    apply_changes(res, changes)
+                    gen["manual_edits"].append(note)
+                    refresh_after_edit()
+                    st.rerun()
+
+            if gen["manual_edits"]:
+                st.text("수정 이력\n" + "\n".join(f"{i+1}. {t}" for i, t in enumerate(gen["manual_edits"])))
+                if st.button("마지막 수정 되돌리기", key="edit_undo"):
+                    st.session_state.schedule_results = gen["undo"].pop()
+                    gen["manual_edits"].pop()
+                    refresh_after_edit()
+                    st.rerun()
 
     st.header("4. 개인별 근무 횟수 통계 및 복사 양식")
 
